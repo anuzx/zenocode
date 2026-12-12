@@ -14,6 +14,31 @@ It works with any OpenAI-compatible API (OpenRouter, OpenAI, local servers, etc.
 - **Context management**: long tool output is trimmed with the full text saved to a temp file, old tool results shrink to stubs after each turn, and when the window fills up (85%) the history is summarised automatically.
 - **Stale-file warnings**: if a file changed on disk since the agent last read it, the agent is told to re-read it before editing.
 - **Saved sessions**: every chat is stored as JSONL under `~/.agents/sessions/`, per project.
+- **Event inbox and outbox**: prompts are queued in SQLite and picked up by a worker, so timers and other event sources can feed the same agent loop.
+
+### Inbox and outbox
+
+Every prompt goes through a small SQLite queue before the agent runs:
+
+```
+TUI prompt -> event_inbox -> worker -> agent loop -> outbox -> TUI
+```
+
+- `event_inbox`: one row per prompt, `pending -> processing -> done | failed`.
+- `outbox`: the final reply, `pending -> sent` once the TUI prints it.
+- The worker is a background thread inside `zenocode`. It starts with your first prompt and processes one event at a time.
+- An event left `processing` by a crash goes back to `pending` on the next start.
+- Database: `~/.agents/zeno.db`. Override with `ZENO_DB_PATH`.
+
+Watch the pipeline from another terminal:
+
+```bash
+sqlite3 ~/.agents/zeno.db ".mode box" \
+  "select id, source, status, text, reply from event_inbox order by id desc limit 10;"
+
+sqlite3 ~/.agents/zeno.db ".mode box" \
+  "select id, channel, status, text from outbox order by id desc limit 10;"
+```
 
 ### Slash commands
 
@@ -128,6 +153,11 @@ src/
 ├── subagent.py     # read-only exploration agent
 ├── commands.py     # /rewind, /sessions, /compact
 ├── session.py      # JSONL transcripts on disk
+├── runtime/
+│   ├── db.py       # event_inbox + outbox (SQLite)
+│   └── worker.py   # claims events and runs them
+├── channels/
+│   └── tui.py      # delivers outbox replies to the terminal
 ├── core/
 │   ├── todos.py    # planning checklist
 │   ├── context.py  # per-turn reminders (time, branch, todos, stale files)
