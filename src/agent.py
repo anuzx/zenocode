@@ -2,6 +2,7 @@ import json
 import os
 
 from src import session
+from src.channels.tui import TuiChannel
 from src.commands import COMMANDS, handle
 from src.commands import compact as run_compact
 from src.core.compact import needed
@@ -9,6 +10,7 @@ from src.core.context import reminder
 from src.core.history import cap, strip, sweep
 from src.core.todos import TODO_SCHEMA, active_form, write_todos
 from src.main import call_llm
+from src.runtime import db, worker
 from src.safety.permissions import check
 from src.safety.sandbox import name as sandbox_name
 from src.subagent import TASK_SCHEMA, task
@@ -72,12 +74,116 @@ Your current working directory is: {os.getcwd()}
 """
 
 
+def run_turn(messages, user_input, approve=ui.approve):
+    """Run one user message to completion on the existing agent loop."""
+    messages.append({"role": "user", "content": user_input})
+    session.save(messages)
+
+    steps = 0
+    while True:
+        steps += 1
+        if steps > MAX_STEPS:
+            ui.note(
+                f"stopped after {MAX_STEPS} steps in one turn - "
+                "tell me to continue, or change the plan"
+            )
+            strip(messages)
+            sweep()
+            session.save(messages)
+            return messages, ""
+
+        with ui.working(active_form()):
+            message, usage = call_llm(messages + [reminder()], tools=ALL_SCHEMAS)
+        messages.append(message.model_dump(exclude_none=True))
+        session.save(messages)
+        ui.usage(usage)
+
+        if message.content and message.tool_calls:
+            ui.agent(message.content)
+        if not message.tool_calls:
+            # The turn is over: whatever tool output is sitting unlocked
+            # in the transcript is now just history, not something the
+            # model needs in full any more. Shrink it, and drop the temp
+            # files cap() spilled for those results, before waiting on
+            # the next user message.
+            strip(messages)
+            sweep()
+            session.save(messages)
+            return messages, (message.content or "")
+
+        for tool_call in message.tool_calls:
+            name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError as error:
+                # A weaker model can fail to escape a quote, backslash
+                # or raw newline inside a long argument (write_file's
+                # content is the usual culprit), producing JSON that
+                # breaks partway through. Tell the model, rather than
+                # letting an unhandled exception crash the whole
+                # program here - tools.execute() already guards its own
+                # copy of this same parse, but check() below needs the
+                # parsed args too, and ran unguarded until now.
+                result = (
+                    f"Error: arguments were not valid JSON ({error}). This "
+                    "usually means a string value - often write_file's "
+                    "content - has an unescaped quote, backslash, or raw "
+                    "newline. Re-emit the call with those escaped, or "
+                    "split a large write_file into a smaller str_replace."
+                )
+                ui.tool(name, {}, result)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": cap(result),
+                    }
+                )
+                continue
+            action, reason = check(name, args)
+            if action == "deny":
+                result = f"Blocked by policy: {reason}"
+            elif action == "ask" and not approve(reason):
+                result = "User declined this action."
+            elif name == "task":
+                # the subagent draws its own spinner and nested panels -
+                # two live Rich displays can't run at the same time
+                _, result = execute(tool_call, tools=ALL_TOOLS)
+            else:
+                with ui.working(ui.phase(name, args)):
+                    _, result = execute(tool_call, tools=ALL_TOOLS)
+            ui.tool(name, args, result)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": cap(result),
+                }
+            )
+        session.save(messages)
+
+        # The request that just went out is the freshest read we have on
+        # how full the window is. If it crossed the line, compact now,
+        # before the next call, rather than waiting for /compact.
+        if needed(usage):
+            messages = run_compact(messages)
+
+
 def main():
     ui.start()
     ui.banner(sandbox_name())
     messages = session.open_session(session.CURRENT) or []
     if messages:
         ui.replay(messages)
+
+    channel = TuiChannel(ui)
+    channel.poll()  # deliver anything a previous run left in the outbox
+    started = False
+
+    def handler(event):
+        nonlocal messages
+        messages, reply = run_turn(messages, event["text"], approve=channel.approve)
+        return reply
 
     while True:
         user_input = ui.ask()
@@ -88,97 +194,16 @@ def main():
             messages = handle(user_input.split()[0], messages)
             continue
 
-        messages.append({"role": "user", "content": user_input})
-        session.save(messages)
+        # Start the worker with the first message, not before: the main thread
+        # is then already in channel.wait() and can answer approvals. Starting
+        # it while ui.ask() blocks would let worker output (or a recovered
+        # event) collide with the prompt.
+        if not started:
+            worker.start(handler)
+            started = True
 
-        steps = 0
-        while True:
-            steps += 1
-            if steps > MAX_STEPS:
-                ui.note(
-                    f"stopped after {MAX_STEPS} steps in one turn - "
-                    "tell me to continue, or change the plan"
-                )
-                strip(messages)
-                sweep()
-                session.save(messages)
-                break
-
-            with ui.working(active_form()):
-                message, usage = call_llm(messages + [reminder()], tools=ALL_SCHEMAS)
-            messages.append(message.model_dump(exclude_none=True))
-            session.save(messages)
-            ui.usage(usage)
-
-            if message.content:
-                ui.agent(message.content)
-            if not message.tool_calls:
-                # The turn is over: whatever tool output is sitting unlocked
-                # in the transcript is now just history, not something the
-                # model needs in full any more. Shrink it, and drop the temp
-                # files cap() spilled for those results, before waiting on
-                # the next user message.
-                strip(messages)
-                sweep()
-                session.save(messages)
-                break
-
-            for tool_call in message.tool_calls:
-                name = tool_call.function.name
-                try:
-                    args = json.loads(tool_call.function.arguments)
-                except json.JSONDecodeError as error:
-                    # A weaker model can fail to escape a quote, backslash
-                    # or raw newline inside a long argument (write_file's
-                    # content is the usual culprit), producing JSON that
-                    # breaks partway through. Tell the model, rather than
-                    # letting an unhandled exception crash the whole
-                    # program here - tools.execute() already guards its own
-                    # copy of this same parse, but check() below needs the
-                    # parsed args too, and ran unguarded until now.
-                    result = (
-                        f"Error: arguments were not valid JSON ({error}). This "
-                        "usually means a string value - often write_file's "
-                        "content - has an unescaped quote, backslash, or raw "
-                        "newline. Re-emit the call with those escaped, or "
-                        "split a large write_file into a smaller str_replace."
-                    )
-                    ui.tool(name, {}, result)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "content": cap(result),
-                        }
-                    )
-                    continue
-                action, reason = check(name, args)
-                if action == "deny":
-                    result = f"Blocked by policy: {reason}"
-                elif action == "ask" and not ui.approve(reason):
-                    result = "User declined this action."
-                elif name == "task":
-                    # the subagent draws its own spinner and nested panels -
-                    # two live Rich displays can't run at the same time
-                    _, result = execute(tool_call, tools=ALL_TOOLS)
-                else:
-                    with ui.working(ui.phase(name, args)):
-                        _, result = execute(tool_call, tools=ALL_TOOLS)
-                ui.tool(name, args, result)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": cap(result),
-                    }
-                )
-            session.save(messages)
-
-            # The request that just went out is the freshest read we have on
-            # how full the window is. If it crossed the line, compact now,
-            # before the next call, rather than waiting for /compact.
-            if needed(usage):
-                messages = run_compact(messages)
+        event_id = db.enqueue("cli", user_input)
+        channel.wait(event_id)
 
 
 if __name__ == "__main__":
