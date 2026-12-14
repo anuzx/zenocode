@@ -1,7 +1,7 @@
 """Transcripts on disk. One JSONL file per chat."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT = str(Path.cwd().resolve()).replace("/", "-")
@@ -14,13 +14,20 @@ def path_for(session_id):
     return SESSION_DIR / f"{session_id}.jsonl"
 
 
+def now():
+    """UTC timestamp, the format session timestamps and last-dream use."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def save(messages):
     """Append what is new. Never rewrite what is already on disk."""
     global WRITTEN
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
     with path_for(CURRENT).open("a") as f:
         for message in messages[WRITTEN:]:
-            f.write(json.dumps(message) + "\n")
+            # _ts records when the message was said. It is stripped on load,
+            # so it never reaches the model; dreaming uses it to find new text.
+            f.write(json.dumps({**message, "_ts": now()}) + "\n")
     WRITTEN = len(messages)
 
 
@@ -62,6 +69,7 @@ def load(session_id):
         elif "compacted" in entry:
             messages = list(entry["compacted"])
         else:
+            entry.pop("_ts", None)  # metadata for dreaming, not for the model
             messages.append(entry)
     return messages
 

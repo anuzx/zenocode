@@ -14,6 +14,7 @@ It works with any OpenAI-compatible API (OpenRouter, OpenAI, local servers, etc.
 - **Context management**: long tool output is trimmed with the full text saved to a temp file, old tool results shrink to stubs after each turn, and when the window fills up (85%) the history is summarised automatically.
 - **Stale-file warnings**: if a file changed on disk since the agent last read it, the agent is told to re-read it before editing.
 - **Saved sessions**: every chat is stored as JSONL under `~/.agents/sessions/`, per project.
+- **File-based memory**: standing orders, an index and topic notes in `.zeno/memory/`, loaded into the system prompt without a vector database.
 - **Event inbox and outbox**: prompts are queued in SQLite and picked up by a worker, so timers and other event sources can feed the same agent loop.
 
 ### Inbox and outbox
@@ -39,6 +40,42 @@ sqlite3 ~/.agents/zeno.db ".mode box" \
 sqlite3 ~/.agents/zeno.db ".mode box" \
   "select id, channel, status, text from outbox order by id desc limit 10;"
 ```
+
+### Memory
+
+Each project gets a small file-based memory in `.zeno/memory/`:
+
+```
+.zeno/memory/
+├── instructions.md   # standing orders: how you want work done
+├── index.md          # one line per note: what is where
+└── notes/<topic>.md  # details, read only when the index points to them
+```
+
+- `instructions.md` and `index.md` are loaded into the system prompt every turn. Keep them short.
+- Notes are not loaded automatically; the agent reads one when the index says it is relevant.
+- When you ask the agent to remember something, or it learns a lasting preference or decision, it updates memory during the turn.
+- The session JSONL is a raw transcript (replay, `/rewind`, `/sessions`); memory is the distilled knowledge that survives across sessions.
+
+### Dreaming
+
+Memory is maintained by a headless batch job, not a chat command:
+
+```bash
+python -m src.dream          # or: zeno-dream
+```
+
+Run it from the repo root. It reads that project's sessions and updates that project's memory. Schedule it with cron or systemd:
+
+```cron
+0 3 * * * cd /path/to/repo && zeno-dream
+```
+
+- Reads user messages and final agent replies since the previous dream (each JSONL message is timestamped when saved).
+- Updates `instructions.md`, `index.md` and `notes/` with small edits.
+- Tools are restricted to the memory folder: no bash, no approvals, no project edits.
+- Advances `.last-dream` only after a successful run; logs to `~/.agents/dream.log`.
+- A second run for the same project exits immediately while one is active.
 
 ### Slash commands
 
@@ -153,6 +190,8 @@ src/
 ├── subagent.py     # read-only exploration agent
 ├── commands.py     # /rewind, /sessions, /compact
 ├── session.py      # JSONL transcripts on disk
+├── memory.py       # instructions.md + index.md + notes/ per project
+├── dream.py        # headless batch job that updates memory from sessions
 ├── runtime/
 │   ├── db.py       # event_inbox + outbox (SQLite)
 │   └── worker.py   # claims events and runs them
