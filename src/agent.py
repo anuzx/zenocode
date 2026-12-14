@@ -1,7 +1,7 @@
 import json
 import os
 
-from src import session
+from src import memory, session
 from src.channels.tui import TuiChannel
 from src.commands import COMMANDS, handle
 from src.commands import compact as run_compact
@@ -79,6 +79,10 @@ def run_turn(messages, user_input, approve=ui.approve):
     messages.append({"role": "user", "content": user_input})
     session.save(messages)
 
+    # Built once per turn: memory edits made during the turn apply on the
+    # next one, and every model call in this turn sends the same prefix.
+    system = {"role": "system", "content": SYSTEM_PROMPT + memory.block()}
+
     steps = 0
     while True:
         steps += 1
@@ -93,7 +97,11 @@ def run_turn(messages, user_input, approve=ui.approve):
             return messages, ""
 
         with ui.working(active_form()):
-            message, usage = call_llm(messages + [reminder()], tools=ALL_SCHEMAS)
+            # Prepended on every call instead of stored in the transcript:
+            # memory can change it between turns, and the JSONL stays pure
+            # conversation (no migration for old sessions, no index shift on
+            # rewind or compaction).
+            message, usage = call_llm([system, *messages, reminder()], tools=ALL_SCHEMAS)
         messages.append(message.model_dump(exclude_none=True))
         session.save(messages)
         ui.usage(usage)
@@ -172,6 +180,7 @@ def run_turn(messages, user_input, approve=ui.approve):
 def main():
     ui.start()
     ui.banner(sandbox_name())
+    memory.ensure()
     messages = session.open_session(session.CURRENT) or []
     if messages:
         ui.replay(messages)

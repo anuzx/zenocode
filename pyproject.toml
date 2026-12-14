@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 zenocode = "src.agent:main"
+zeno-dream = "src.dream:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

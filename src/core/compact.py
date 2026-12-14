@@ -95,7 +95,11 @@ def safe_boundary(messages, start):
     A tool result has to keep the assistant message that asked for it, so the
     only safe cut points are the messages that open a fresh exchange.
     """
-    for index in range(max(start, 1), len(messages)):
+    for index in range(max(start, 0), len(messages)):
+        if index == 0:
+            if messages[0]["role"] != "tool":
+                return 0
+            continue
         previous = messages[index - 1]
         if messages[index]["role"] == "tool" or previous.get("tool_calls"):
             continue
@@ -106,22 +110,21 @@ def safe_boundary(messages, start):
 def tail_start(messages, budget):
     """Walk back from the end, taking messages until the tail fills `budget`."""
     total = 0
-    for index in range(len(messages) - 1, 0, -1):
+    for index in range(len(messages) - 1, -1, -1):
         total += estimate([messages[index]])
         if total > budget:
             return safe_boundary(messages, index)
-    return safe_boundary(messages, 1)
+    return safe_boundary(messages, 0)
 
 
 def compact(messages):
-    """system + summary + a recent tail. The caller freezes what comes back."""
+    """summary + a recent tail. The caller freezes what comes back."""
     cut = tail_start(messages, config.CONTEXT_WINDOW * config.COMPACT_TO)
-    if cut <= 1:
+    if cut <= 0:
         return messages  # nothing old enough to be worth summarising
 
-    summary = summarize(messages[1:cut])
+    summary = summarize(messages[:cut])
     kept = [
-        messages[0],
         {"role": "user", "content": HANDOFF.format(summary=summary)},
         *messages[cut:],
     ]
