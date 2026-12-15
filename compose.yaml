@@ -1,0 +1,34 @@
+# The background half of zeno: the timer scheduler and the dream worker.
+# zenocode itself runs on the host, in whatever project you are working on.
+#
+#   docker compose up -d --build
+#
+# Both services mount your home at the same absolute path, so the database,
+# sessions, ~/.agents/env and each project's .zeno/memory are the exact files
+# zenocode uses on the host.
+
+x-defaults: &defaults
+  build: .
+  image: zeno
+  restart: unless-stopped
+  working_dir: /app
+  user: "${ZENO_UID:-1000}:${ZENO_GID:-1000}"
+  environment:
+    HOME: ${HOME}
+    TZ: ${TZ:-UTC}
+    DREAM_CRON: ${DREAM_CRON:-0 3 * * *}
+  volumes:
+    # Same path inside and outside: project slugs and memory paths must match.
+    # Projects outside $HOME need another bind mount here.
+    - ${HOME}:${HOME}
+
+services:
+  # Seeds /dream at 3 AM, then only turns due timers into inbox events.
+  scheduler:
+    <<: *defaults
+    command: zeno-scheduler
+
+  # Claims timer events and runs one dream per registered project.
+  worker:
+    <<: *defaults
+    command: zeno-worker

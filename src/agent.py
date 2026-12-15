@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 from src import memory, session
 from src.channels.tui import TuiChannel
@@ -181,6 +182,9 @@ def main():
     ui.start()
     ui.banner(sandbox_name())
     memory.ensure()
+    # The timer worker runs outside this process, so it needs to know where
+    # this project lives before it can dream about it.
+    db.register_project(Path.cwd().resolve())
     messages = session.open_session(session.CURRENT) or []
     if messages:
         ui.replay(messages)

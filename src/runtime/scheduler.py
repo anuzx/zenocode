@@ -10,16 +10,17 @@ A cron schedule stays pending and moves to its next run, counted from now. If
 the machine slept through several runs, it fires once, not once per missed run.
 """
 
+import os
 import time
 
-from src.runtime import db, maintenance
+from src.runtime import db
 
 DREAM_PROMPT = "/dream"
-DREAM_CRON = "0 3 * * *"
+DREAM_CRON = os.environ.get("DREAM_CRON", "0 3 * * *")
 
 
 def seed():
-    """Add the nightly dream if this database does not have it yet."""
+    """Add the nightly dream, or move it if DREAM_CRON changed."""
     return db.seed_timer(DREAM_PROMPT, DREAM_CRON)
 
 
@@ -59,10 +60,15 @@ def fire():
 
 
 def run(poll=1):
-    """Seed the schedule, start the timer worker, and fire timers forever."""
+    """Seed the schedule and fire timers forever.
+
+    The worker is a separate service (zeno-worker), exactly like the harness
+    in neural-agent: the scheduler only puts work in the inbox.
+    """
     if seed():
         print(f"scheduler: seeded {DREAM_PROMPT!r} at {DREAM_CRON}", flush=True)
-    maintenance.start()
+    else:
+        print(f"scheduler: {DREAM_PROMPT!r} already scheduled", flush=True)
     print("scheduler: running", flush=True)
 
     while True:

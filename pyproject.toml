@@ -20,6 +20,7 @@ dependencies = [
 zenocode = "src.agent:main"
 zeno-dream = "src.dream:main"
 zeno-scheduler = "src.runtime.scheduler:main"
+zeno-worker = "src.runtime.maintenance:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

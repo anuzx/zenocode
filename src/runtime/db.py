@@ -1,8 +1,9 @@
-"""The event inbox, outbox and timers.
+"""The event inbox, outbox, timers and known projects.
 
     event_inbox   what to do: a message, timer or other wake-up
     outbox        what to say: the reply, waiting for a channel to pick it up
     timers        when to wake up: one-shot follow-ups and cron schedules
+    projects      where zenocode has run, so the timer worker can dream there
 
 The database is a single SQLite file. It lives outside the project so every
 repo shares the same queue:
@@ -49,6 +50,13 @@ CREATE TABLE IF NOT EXISTS timers (
     cron       TEXT,                             -- set for a schedule: '0 3 * * *' (local time)
     status     TEXT NOT NULL DEFAULT 'pending',  -- pending -> fired (a schedule stays pending)
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Projects zenocode has been opened in. The timer worker dreams over these,
+-- because it runs outside any one project's working directory.
+CREATE TABLE IF NOT EXISTS projects (
+    path       TEXT PRIMARY KEY,
+    last_seen  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_event_inbox_pending
@@ -180,14 +188,23 @@ def next_run(cron):
 
 
 def seed_timer(prompt, cron):
-    """Add a recurring timer if it is not already pending. Returns True if new."""
+    """Add a recurring timer, or update one whose schedule changed.
+
+    Returns True if the timer is new.
+    """
     connection = connect()
     connection.execute("BEGIN IMMEDIATE")
     try:
         existing = connection.execute(
-            "SELECT 1 FROM timers WHERE prompt = ? AND status = 'pending'", (prompt,)
+            "SELECT id, cron FROM timers WHERE prompt = ? AND status = 'pending'",
+            (prompt,),
         ).fetchone()
         if existing:
+            if existing["cron"] != cron:
+                connection.execute(
+                    "UPDATE timers SET due_at = ?, cron = ? WHERE id = ?",
+                    (next_run(cron), cron, existing["id"]),
+                )
             connection.execute("COMMIT")
             return False
         connection.execute(
@@ -199,6 +216,31 @@ def seed_timer(prompt, cron):
         connection.execute("ROLLBACK")
         raise
     return True
+
+
+def register_project(path):
+    """Remember that zenocode has run in this project.
+
+    The timer worker dreams with cwd set to each registered project, so this
+    is how a dream finds the sessions and memory folder that belong to it.
+    """
+    connect().execute(
+        """
+        INSERT INTO projects (path) VALUES (?)
+        ON CONFLICT(path) DO UPDATE SET last_seen = CURRENT_TIMESTAMP
+        """,
+        (str(path),),
+    )
+
+
+def projects():
+    """Registered project paths, most recently used first."""
+    return [
+        row["path"]
+        for row in connect().execute(
+            "SELECT path FROM projects ORDER BY last_seen DESC, path"
+        )
+    ]
 
 
 def queue(channel, text):
