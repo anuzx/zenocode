@@ -13,11 +13,13 @@ dependencies = [
     "python-dotenv>=1.2.3",
     "prompt_toolkit>=3",
     "rich>=13",
+    "croniter>=8.0.0",
 ]
 
 [project.scripts]
 zenocode = "src.agent:main"
 zeno-dream = "src.dream:main"
+zeno-scheduler = "src.runtime.scheduler:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

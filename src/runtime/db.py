@@ -1,9 +1,8 @@
-"""The event inbox and outbox.
-
-Two tables, one worker:
+"""The event inbox, outbox and timers.
 
     event_inbox   what to do: a message, timer or other wake-up
     outbox        what to say: the reply, waiting for a channel to pick it up
+    timers        when to wake up: one-shot follow-ups and cron schedules
 
 The database is a single SQLite file. It lives outside the project so every
 repo shares the same queue:
@@ -17,9 +16,13 @@ file, ...).
 import os
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
+from croniter import croniter
+
 DB_PATH = Path(os.environ.get("ZENO_DB_PATH", "~/.agents/zeno.db")).expanduser()
+DB_TIME = "%Y-%m-%d %H:%M:%S"  # the format SQLite's CURRENT_TIMESTAMP uses (UTC)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS event_inbox (
@@ -39,10 +42,21 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS timers (
+    id         INTEGER PRIMARY KEY,
+    prompt     TEXT NOT NULL,                    -- what to enqueue when it fires
+    due_at     TEXT NOT NULL,                    -- UTC, same format as CURRENT_TIMESTAMP
+    cron       TEXT,                             -- set for a schedule: '0 3 * * *' (local time)
+    status     TEXT NOT NULL DEFAULT 'pending',  -- pending -> fired (a schedule stays pending)
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_event_inbox_pending
     ON event_inbox(status, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending
     ON outbox(channel, status, id);
+CREATE INDEX IF NOT EXISTS idx_timers_due
+    ON timers(status, due_at);
 """
 
 # One connection per thread. The TUI and the worker run in different threads,
@@ -75,15 +89,30 @@ def enqueue(source, text):
     return cursor.lastrowid
 
 
-def claim_next():
-    """Atomically take the oldest pending event, or None if the queue is empty."""
+def _source_filter(sources, column="source"):
+    """SQL fragment and parameters for `column IN (...)`."""
+    if not sources:
+        return "", []
+    marks = ",".join("?" * len(sources))
+    return f" AND {column} IN ({marks})", list(sources)
+
+
+def claim_next(sources=None):
+    """Atomically take the oldest pending event, or None if the queue is empty.
+
+    `sources` narrows the claim to one lane (for example, the TUI only takes
+    'cli' and the timer worker only takes 'timer').
+    """
+    where, params = _source_filter(sources)
     return connect().execute(
-        """
+        f"""
         UPDATE event_inbox SET status = 'processing'
         WHERE id = (SELECT id FROM event_inbox
-                    WHERE status = 'pending' ORDER BY id LIMIT 1)
+                    WHERE status = 'pending'{where}
+                    ORDER BY id LIMIT 1)
         RETURNING *
-        """
+        """,
+        params,
     ).fetchone()
 
 
@@ -126,11 +155,50 @@ def fail(event_id, error):
     )
 
 
-def recover():
-    """Put events left 'processing' by a dead process back in the queue."""
+def recover(sources=None):
+    """Put events left 'processing' by a dead process back in the queue.
+
+    `sources` keeps one worker from resetting another worker's lane.
+    """
+    where, params = _source_filter(sources)
     return connect().execute(
-        "UPDATE event_inbox SET status = 'pending' WHERE status = 'processing'"
+        f"UPDATE event_inbox SET status = 'pending' "
+        f"WHERE status = 'processing'{where}",
+        params,
     ).rowcount
+
+
+def next_run(cron):
+    """The next time a cron expression matches, as a UTC db time.
+
+    Counted from now, not from the previous run: after a long sleep a schedule
+    fires once, not once for every run it missed.
+    """
+    local_now = datetime.now().astimezone()
+    next_time = croniter(cron, local_now).get_next(datetime)
+    return next_time.astimezone(timezone.utc).strftime(DB_TIME)
+
+
+def seed_timer(prompt, cron):
+    """Add a recurring timer if it is not already pending. Returns True if new."""
+    connection = connect()
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        existing = connection.execute(
+            "SELECT 1 FROM timers WHERE prompt = ? AND status = 'pending'", (prompt,)
+        ).fetchone()
+        if existing:
+            connection.execute("COMMIT")
+            return False
+        connection.execute(
+            "INSERT INTO timers (prompt, due_at, cron) VALUES (?, ?, ?)",
+            (prompt, next_run(cron), cron),
+        )
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    return True
 
 
 def queue(channel, text):

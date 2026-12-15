@@ -208,7 +208,9 @@ def main():
         # it while ui.ask() blocks would let worker output (or a recovered
         # event) collide with the prompt.
         if not started:
-            worker.start(handler)
+            # Chat only: timer events belong to the scheduler's maintenance
+            # lane, so the TUI never claims a dream while it is at the prompt.
+            worker.start(handler, sources=("cli",))
             started = True
 
         event_id = db.enqueue("cli", user_input)

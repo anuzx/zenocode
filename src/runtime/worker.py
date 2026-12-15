@@ -11,15 +11,17 @@ import time
 from src.runtime import db
 
 
-def start(handler, channel="cli", poll=0.2):
+def start(handler, channel="cli", poll=0.2, sources=None):
     """Recover crashed events and start the worker in a background thread.
 
     handler(event_row) -> str: run one event to completion, return the reply.
+    `sources` keeps separate workers on separate lanes (the TUI takes 'cli',
+    the scheduler takes 'timer').
     """
-    db.recover()
+    db.recover(sources)
     thread = threading.Thread(
         target=_loop,
-        args=(handler, channel, poll),
+        args=(handler, channel, poll, sources),
         name="zeno-worker",
         daemon=True,
     )
@@ -27,10 +29,10 @@ def start(handler, channel="cli", poll=0.2):
     return thread
 
 
-def _loop(handler, channel, poll):
+def _loop(handler, channel, poll, sources):
     while True:
         try:
-            event = db.claim_next()
+            event = db.claim_next(sources)
         except Exception:  # transient database problem: retry rather than die
             time.sleep(poll)
             continue
