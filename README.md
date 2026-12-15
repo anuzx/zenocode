@@ -39,6 +39,8 @@ read and write exactly the same database, sessions and memory files as
 `zenocode`.
 
 ## System architecture
+<img width="4660" height="1885" alt="image" src="https://github.com/user-attachments/assets/ab69228d-1979-4b49-8d82-6cd8cdeb8aa4" />
+
 
 ## Quick start
 
