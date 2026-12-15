@@ -1,39 +1,51 @@
-# Zeno
+# Zenocode
 
-A coding agent for your terminal that remembers your projects.
+**A self-improving, always-on personal coding agent.**
 
-You run `zenocode` inside any project. It reads, searches, edits and runs code,
-asking before anything risky. Between sessions, a background worker turns what
-you said into file-based memory, so the next session starts with your standing
-orders and the project's details already in context.
+`zenocode` works in your terminal, in any project. It reads, searches, edits
+and runs code, asks before anything risky, and remembers your standing orders
+and each project's details in plain Markdown. A background scheduler and dream worker stay on to consolidate what it learned,
+so it gets better at your codebase the more you use it.
 
 No vector database. Memory is plain Markdown.
 
+## Features
+
+- **Agent loop with tools** — `bash`, `read_file`, `write_file`, `str_replace`.
+- **Todo planning** — an explicit checklist for multi-step work.
+- **Subagents** — read-only explorers with their own context window.
+- **Sandboxed bash** — Seatbelt on macOS, bubblewrap on Linux; reads anywhere, writes only inside the project, no network by default.
+- **Permission rules** — safe reads run silently, risky commands ask first, dangerous ones are denied.
+- **Context management** — long tool output is trimmed, old results shrink, and history compacts automatically when the window fills.
+- **Saved sessions** — JSONL per project, with `/rewind`, `/sessions` and `/compact`.
+- **File-based memory** — standing orders, an index and topic notes in `.zeno/memory/`; notes load on demand.
+- **Dreaming** — a nightly batch job, reviews recent sessions and updates memory.
+- **Always-on background services** — Docker Compose runs the scheduler and dream worker, and catches up after downtime.
+- **Event inbox and outbox** — a SQLite queue shared by chat, timers and future channels.
+
 ## How it works
 
-```text
-your terminal                     docker compose
-┌──────────────┐                 ┌──────────────────────────────┐
-│   zenocode   │── cli events ──►│ scheduler  03:00 → /dream     │
-│ agent loop   │   SQLite queue  │ worker     runs each dream    │
-└──────────────┘◄─ replies ──────└──────────────────────────────┘
-        │                                     │
-        └──────────► ~/.agents/zeno.db ◄──────┘
-                     sessions, projects, timers
-```
+`zenocode` is the agent you talk to. It runs on your machine, in the project
+you are working in, with your files and tools.
 
-- **zenocode** runs on the host, in your project, with your files and tools.
-- **scheduler** only turns due timers into queue events.
-- **worker** claims timer events and runs one dream per registered project.
-- Both container services mount your home at the same absolute path, so they
-  read and write the same database, sessions and `.zeno/memory` as `zenocode`.
+The background half is two small services started by Docker Compose. The
+scheduler checks for due timers and puts a `/dream` event into a SQLite queue
+at 3 AM. The worker picks that event up and runs one dream for every project
+`zenocode` has been opened in. Each dream reads that project's recent
+sessions, updates its `.zeno/memory/`, and goes back to sleep.
+
+Both containers mount your home directory at the same absolute path, so they
+read and write exactly the same database, sessions and memory files as
+`zenocode`.
+
+## System architecture
 
 ## Quick start
 
 Requirements: Docker, `uv`, and an OpenAI-compatible API.
 
 ```bash
-git clone https://github.com/anuzx/zeno.git ~/zeno
+git clone https://github.com/anuzx/zenocode.git ~/zeno
 cd ~/zeno
 
 cp .env.example .env
@@ -130,28 +142,18 @@ Inside a chat:
 
 ## Where state lives
 
-| Path | What |
-|---|---|
-| `~/.agents/zeno.db` | inbox, outbox, timers, registered projects |
-| `~/.agents/env` | `BASE_URL`, `API_KEY`, `MODEL` |
-| `~/.agents/sessions/<project>/` | JSONL transcripts and `.last-dream` |
-| `~/.agents/dream.log` | dream summaries |
-| `<project>/.zeno/memory/` | the project's memory |
+| Path                            | What                                       |
+| ------------------------------- | ------------------------------------------ |
+| `~/.agents/zeno.db`             | inbox, outbox, timers, registered projects |
+| `~/.agents/env`                 | `BASE_URL`, `API_KEY`, `MODEL`             |
+| `~/.agents/sessions/<project>/` | JSONL transcripts and `.last-dream`        |
+| `~/.agents/dream.log`           | dream summaries                            |
+| `<project>/.zeno/memory/`       | the project's memory                       |
 
 Everything is on the host; the containers hold no state.
-
 
 ## Running without Docker
 
 `zenocode` and `zeno-dream` already work on the host after `uv tool install .`.
 Docker is only the background scheduler and dream worker. If you prefer not to
 use it, run the dream yourself from a project (`zeno-dream`) or from cron.
-
-## Limits
-
-- Projects must live under `$HOME` so the worker can reach them. For another
-  root, add a bind mount to `compose.yaml`.
-- If your user is not UID/GID 1000, set `ZENO_UID` and `ZENO_GID` in `.env`.
-- `zenocode` works with the scheduler stopped; only background dreaming stops.
-- Only the terminal channel is implemented. Timers, Telegram and webhooks are
-  not user-facing features yet.
